@@ -1,9 +1,30 @@
 import { Module } from '@nestjs/common';
 import { MailerModule as NestMailerModule } from '@nestjs-modules/mailer';
-import { HandlebarsAdapter } from '@nestjs-modules/mailer/dist/adapters/handlebars.adapter';
+import type { HandlebarsAdapter as HandlebarsAdapterType } from '@nestjs-modules/mailer/dist/adapters/handlebars.adapter';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { MailService } from './mailer.service';
 import * as path from 'path';
+
+// @nestjs-modules/mailer 2.1+–2.3.9 exports ./adapters/* without ./dist/*, while 2.0.x only has ./dist/adapters/*
+function loadHandlebarsAdapter(): typeof HandlebarsAdapterType {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    return require('@nestjs-modules/mailer/adapters/handlebars.adapter')
+      .HandlebarsAdapter;
+  } catch (err: any) {
+    if (
+      err?.code !== 'MODULE_NOT_FOUND' &&
+      err?.code !== 'ERR_PACKAGE_PATH_NOT_EXPORTED'
+    ) {
+      throw err;
+    }
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    return require('@nestjs-modules/mailer/dist/adapters/handlebars.adapter')
+      .HandlebarsAdapter;
+  }
+}
+
+const HandlebarsAdapter = loadHandlebarsAdapter();
 
 @Module({
   imports: [
