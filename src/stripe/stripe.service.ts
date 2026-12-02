@@ -99,13 +99,15 @@ export class StripeService {
     console.log('[WEBHOOK] Full event payload  :', JSON.stringify(event, null, 2));
 
     switch (eventType) {
-      case 'payment.captured': {
-        const payment = event.payload?.payment?.entity;
+      case 'payment.captured':
+      case 'payment.order.paid': {
+        const payment =
+          event.payload?.payment?.entity ?? event.payload?.order?.entity;
         if (payment) {
           console.log('[WEBHOOK] Routing to handlePaymentCaptured, payment id:', payment.id);
           await this.handlePaymentCaptured(payment);
         } else {
-          console.warn('[WEBHOOK] ⚠️  payment.captured event has no payment entity.');
+          console.warn(`[WEBHOOK] ⚠️  ${eventType} event has no payment entity.`);
         }
         break;
       }
@@ -204,7 +206,13 @@ export class StripeService {
             'confirmed',
           );
 
-          // Decrement the newly activated plan's bookingsPending
+          // Notify the patient by email now that payment is confirmed.
+          // This is the ONLY place the patient confirmation email fires —
+          // never at booking creation time.
+          await this.bookingsService.sendPatientBookingConfirmationEmail(
+            notes.bookingId,
+          );
+
           await this.prisma.userPlan.update({
             where: { id: notes.userPlanId },
             data: { bookingsPending: { decrement: 1 } },
@@ -272,6 +280,11 @@ export class StripeService {
         bookingId,
         'confirmed',
       );
+
+      // Notify the patient by email now that payment is confirmed.
+      // This is the ONLY place the patient confirmation email fires —
+      // never at booking creation time.
+      await this.bookingsService.sendPatientBookingConfirmationEmail(bookingId);
 
       // Add consultation session
       console.log('[CAPTURED] [ONE_TIME] Creating consultation session...');
