@@ -64,16 +64,18 @@ enum ChatMessageType {
 
 // Tables
 model User {
-  id             String     @id @default(uuid()) @map("id")
-  name           String     @map("name")
-  email          String     @unique @map("email")
-  phone          String?    @map("phone")
-  status         UserStatus @default(active) @map("status")
-  roleId         String     @map("role_id")
-  profilePicture String?    @map("profile_picture")
-  createdAt      DateTime   @default(now()) @map("created_at")
-  updatedAt      DateTime   @updatedAt @map("updated_at")
-  password       String?    @map("password")
+  id                String     @id @default(uuid()) @map("id")
+  name              String     @map("name")
+  email             String     @unique @map("email")
+  phone             String?    @map("phone")
+  status            UserStatus @default(active) @map("status")
+  bookingQueueOrder Int        @default(0) @map("booking_queue_order")
+  roleId            String     @map("role_id")
+  profilePicture    String?    @map("profile_picture")
+  fcmToken          String?    @map("fcm_token") // Firebase Cloud Messaging device token
+  createdAt         DateTime   @default(now()) @map("created_at")
+  updatedAt         DateTime   @updatedAt @map("updated_at")
+  password          String?    @map("password")
 
   role                   Role                   @relation(fields: [roleId], references: [id])
   userOtps               UserOtp[]
@@ -102,6 +104,17 @@ model DoctorProfile {
   doctor User @relation(fields: [doctorId], references: [id])
 
   @@map("doctor_profiles")
+}
+
+model BookingSetting {
+  id                     String   @id @default(uuid()) @map("id")
+  settingKey             String   @unique @default("default") @map("setting_key")
+  bookingDurationMinutes Int      @default(30) @map("booking_duration_minutes")
+  bookingCharge          Decimal  @default(100.0) @map("booking_charge")
+  createdAt              DateTime @default(now()) @map("created_at")
+  updatedAt              DateTime @updatedAt @map("updated_at")
+
+  @@map("booking_settings")
 }
 
 model Role {
@@ -180,19 +193,20 @@ model Transaction {
 }
 
 model Booking {
-  id          String        @id @default(uuid()) @map("id")
-  doctorId    String        @map("doctor_id")
-  patientId   String        @map("patient_id")
-  scheduledAt DateTime      @map("scheduled_at")
-  sessionType SessionType   @map("session_type")
-  type        BookingType   @map("type")
-  status      BookingStatus @default(pending) @map("status")
-  isPaid      Boolean       @default(false) @map("is_paid")
-  paymentType PaymentType   @map("payment_type")
-  userPlanId  String?       @map("user_plan_id")
-  amount      Decimal       @default(0.0) @map("amount")
-  createdAt   DateTime      @default(now()) @map("created_at")
-  updatedAt   DateTime      @updatedAt @map("updated_at")
+  id           String        @id @default(uuid()) @map("id")
+  doctorId     String        @map("doctor_id")
+  patientId    String        @map("patient_id")
+  scheduledAt  DateTime      @map("scheduled_at")
+  sessionType  SessionType   @map("session_type")
+  type         BookingType   @map("type")
+  status       BookingStatus @default(pending) @map("status")
+  isPaid       Boolean       @default(false) @map("is_paid")
+  paymentType  PaymentType   @map("payment_type")
+  userPlanId   String?       @map("user_plan_id")
+  amount       Decimal       @default(0.0) @map("amount")
+  reminderSent Boolean       @default(false) @map("reminder_sent") // true after 5-min push notification sent
+  createdAt    DateTime      @default(now()) @map("created_at")
+  updatedAt    DateTime      @updatedAt @map("updated_at")
 
   doctor      User         @relation("DoctorBookings", fields: [doctorId], references: [id])
   patient     User         @relation("PatientBookings", fields: [patientId], references: [id])
@@ -242,7 +256,7 @@ model DoctorUnavailability {
 
 model ChatSession {
   id        String            @id @default(uuid()) @map("id")
-  patientId String            @map("patient_id")
+  patientId String            @unique @map("patient_id") // One persistent session per patient
   supportId String?           @map("support_id")
   startedAt DateTime          @default(now()) @map("started_at")
   endedAt   DateTime?         @map("ended_at")

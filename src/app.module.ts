@@ -1,6 +1,7 @@
 // src/app.module.ts
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
+import { EventEmitterModule } from '@nestjs/event-emitter';
 import { PrismaModule } from './prisma/prisma.module';
 import { AuthModule } from './auth/auth.module';
 import { UsersModule } from './users/users.module';
@@ -20,6 +21,8 @@ import { MailerModule } from './mailer/mailer.module';
 import { AffirmationsModule } from './affirmations/affirmations.module';
 import { MoodSupportModule } from './mood-support/mood-support.module';
 import { ContactUsModule } from './contact-us/contact-us.module';
+import { NotificationsModule } from './notifications/notifications.module';
+import { BookingSettingsModule } from './booking-settings/booking-settings.module';
 
 @Module({
   imports: [
@@ -27,6 +30,7 @@ import { ContactUsModule } from './contact-us/contact-us.module';
       isGlobal: true,
       envFilePath: `.env${process.env.NODE_ENV === 'test' ? '.test' : ''}`,
     }),
+    EventEmitterModule.forRoot(),
     ScheduleModule.forRoot(),
     PrismaModule,
     AuthModule,
@@ -46,6 +50,8 @@ import { ContactUsModule } from './contact-us/contact-us.module';
     AffirmationsModule,
     MoodSupportModule,
     ContactUsModule,
+    NotificationsModule,
+    BookingSettingsModule,
   ],
 })
-export class AppModule {}
+export class AppModule { }

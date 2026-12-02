@@ -22,11 +22,11 @@ import isBetween from 'dayjs/plugin/isBetween';
 import utc from 'dayjs/plugin/utc';
 import timezone from 'dayjs/plugin/timezone';
 import { StripeService } from 'src/stripe/stripe.service';
+import { NotificationsService } from 'src/notifications/notifications.service';
+import { MailService } from 'src/mailer/mailer.service';
 
 dayjs.extend(utc);
 dayjs.extend(timezone);
-
-const SESSION_DURATION_MS = 60 * 60 * 1000;
 
 function overlaps(aStart: Date, aEnd: Date, bStart: Date, bEnd: Date) {
   return aStart < bEnd && aEnd > bStart;
@@ -38,7 +38,101 @@ export class BookingsService {
     private prisma: PrismaService,
     @Inject(forwardRef(() => StripeService))
     private stripeService: StripeService,
-  ) {}
+    private notificationsService: NotificationsService,
+    private mailService: MailService,
+  ) { }
+
+  private async getBookingSettings() {
+    const setting = await this.prisma.bookingSetting.upsert({
+      where: { settingKey: 'default' },
+      update: {},
+      create: { settingKey: 'default' },
+      select: {
+        bookingDurationMinutes: true,
+        bookingCharge: true,
+      },
+    });
+
+    return {
+      durationMinutes: setting.bookingDurationMinutes,
+      amount: Number(setting.bookingCharge),
+    };
+  }
+
+  async sendDoctorBookingStatusEmail(
+    bookingId: string,
+    status: 'pending' | 'confirmed' | 'cancelled',
+  ) {
+    const booking = await this.prisma.booking.findUnique({
+      where: { id: bookingId },
+      include: {
+        doctor: { select: { name: true, email: true } },
+        patient: { select: { name: true, email: true } },
+      },
+    });
+
+    if (!booking?.doctor?.email || !booking?.patient?.name) {
+      return;
+    }
+
+    const bookingSettings = await this.getBookingSettings();
+
+    const result = await this.mailService.sendDoctorBookingStatusEmail({
+      to: booking.doctor.email,
+      doctorName: booking.doctor.name,
+      patientName: booking.patient.name,
+      scheduledAt: booking.scheduledAt,
+      sessionType: booking.sessionType,
+      durationMinutes: bookingSettings.durationMinutes,
+      amount: Number(booking.amount || bookingSettings.amount),
+      status,
+    });
+
+    if (!result?.success) {
+      console.warn(
+        `⚠️ [mail] Failed to send doctor booking ${status} email for booking ${bookingId}: ${result?.error ?? 'unknown error'}`,
+      );
+    }
+  }
+
+  /**
+   * Sends a booking confirmation email to the PATIENT after payment is captured.
+   * Called from the Razorpay webhook handler so the email only fires once payment succeeds.
+   */
+  async sendPatientBookingConfirmationEmail(bookingId: string) {
+    const booking = await this.prisma.booking.findUnique({
+      where: { id: bookingId },
+      include: {
+        doctor: { select: { name: true } },
+        patient: { select: { name: true, email: true } },
+      },
+    });
+
+    if (!booking?.patient?.email || !booking?.patient?.name) {
+      console.warn(
+        `⚠️ [mail] Cannot send patient confirmation — missing patient data for booking ${bookingId}`,
+      );
+      return;
+    }
+
+    const bookingSettings = await this.getBookingSettings();
+
+    const result = await this.mailService.sendPatientBookingConfirmationEmail({
+      to: booking.patient.email,
+      patientName: booking.patient.name,
+      doctorName: booking.doctor?.name ?? 'your doctor',
+      scheduledAt: booking.scheduledAt,
+      sessionType: booking.sessionType,
+      durationMinutes: bookingSettings.durationMinutes,
+      amount: Number(booking.amount || bookingSettings.amount),
+    });
+
+    if (!result?.success) {
+      console.warn(
+        `⚠️ [mail] Failed to send patient booking confirmation email for booking ${bookingId}: ${result?.error ?? 'unknown error'}`,
+      );
+    }
+  }
 
   // Create booking with plan or one-time payment
   async create(dto: CreateBookingDto, clientId: string) {
@@ -71,17 +165,18 @@ export class BookingsService {
 
     console.log('📦 Active Plans:', activePlans);
 
+    const bookingSettings = await this.getBookingSettings();
+    const consultationCharge = bookingSettings.amount;
+    const durationMinutes = bookingSettings.durationMinutes;
+
     const assignedDoctorId =
-      doctorId || (await this.assignAvailableDoctor(new Date(scheduledAt)));
+      doctorId ||
+      (await this.assignAvailableDoctor(new Date(scheduledAt), durationMinutes));
 
     console.log('👨‍⚕️ Assigned Doctor ID:', assignedDoctorId);
 
-    const consultationCharge = await this.getConsultationCharge(
-      assignedDoctorId,
-      sessionType,
-    );
-
     console.log('💰 Consultation Charge:', consultationCharge);
+    console.log('⏱️ Booking Duration Minutes:', durationMinutes);
 
     let booking: Booking;
 
@@ -105,37 +200,152 @@ export class BookingsService {
 
       console.log('📘 Booking created:', booking);
 
-      const paymentIntent = await this.stripeService.createPaymentIntent(
+      const paymentOrder = await this.stripeService.createPaymentIntent(
         patientId,
         Number(consultationCharge),
         PaymentType.one_time,
         {
+          userId: patientId,   // webhook reads notes.userId
+          type: 'one_time',    // webhook reads notes.type — required to route correctly
           patientId,
           doctorId: assignedDoctorId,
           bookingId: booking.id,
         },
       );
 
-      console.log('💳 Stripe payment intent:', paymentIntent);
+      console.log('💳 Razorpay order created:', paymentOrder);
 
-      await this.markDoctorUnavailable(assignedDoctorId, new Date(scheduledAt));
+      // Doctor will be marked unavailable only when booking is confirmed via webhook
 
       return {
         booking,
-        paymentIntent,
-        message: 'Booking created. Confirm payment on frontend.',
+        paymentOrder,
+        message: 'Booking created. Complete payment via Razorpay on frontend.',
       };
     }
 
     if (paymentType === PaymentType.plan) {
-      const selectedPlan = activePlans.find((p) => p.bookingsPending > 0);
+      // If caller specifies a userPlanId, use that exact plan.
+      // Otherwise fall back to the first active plan with remaining bookings.
+      const { userPlanId: requestedPlanId } = dto;
+
+      let selectedPlan = requestedPlanId
+        ? activePlans.find((p) => p.id === requestedPlanId)
+        : activePlans.find((p) => p.bookingsPending > 0);
+
+      if (requestedPlanId && !selectedPlan) {
+        // May not be in activePlans cache if it was just activated — fetch directly
+        const directPlan = await this.prisma.userPlan.findFirst({
+          where: {
+            id: requestedPlanId,
+            patientId: clientId,
+            isActive: true,
+            endDate: { gte: new Date() },
+          },
+          include: { package: true },
+        });
+        if (!directPlan) {
+          throw new BadRequestException(
+            'The specified subscription plan is not valid or does not belong to you.',
+          );
+        }
+        selectedPlan = directPlan as any;
+      }
+
+      if (selectedPlan && selectedPlan.bookingsPending <= 0) {
+        throw new BadRequestException(
+          'The selected subscription has no bookings remaining.',
+        );
+      }
 
       if (!selectedPlan) {
         console.warn(
           '⚠️ No plan with available bookings found for client:',
           clientId,
         );
-        throw new BadRequestException('Plan usage limit reached');
+
+        // If the caller provided a packageId, auto-create a Razorpay order
+        // AND create the booking immediately (pending) so it gets confirmed
+        // automatically by the webhook on payment — no retry needed.
+        const { packageId } = dto;
+        if (packageId) {
+          const planPackage = await this.prisma.planPackage.findUnique({
+            where: { id: packageId },
+          });
+
+          if (!planPackage || !planPackage.isActive) {
+            throw new BadRequestException(
+              'Plan not found or inactive. Please choose a valid plan.',
+            );
+          }
+
+          const startDate = new Date();
+          const endDate = new Date(startDate);
+          endDate.setDate(endDate.getDate() + planPackage.timePeriod);
+
+          // Create inactive UserPlan — activated by webhook on payment
+          const userPlan = await this.prisma.userPlan.create({
+            data: {
+              patientId,
+              packageId,
+              bookingsPending: planPackage.bookingFrequency,
+              startDate,
+              endDate,
+              isActive: false,
+            },
+          });
+
+          // Create the booking immediately (pending) so the webhook confirms it
+          const pendingBooking = await this.prisma.booking.create({
+            data: {
+              doctorId: assignedDoctorId,
+              patientId,
+              scheduledAt: new Date(scheduledAt),
+              type,
+              paymentType,
+              isPaid: false,
+              userPlanId: userPlan.id,
+              amount: consultationCharge,
+              status: BookingStatus.pending,
+              sessionType,
+            },
+            include: { doctor: true },
+          });
+
+          // Doctor will be marked unavailable only when booking is confirmed via webhook
+
+          const paymentOrder = await this.stripeService.createPaymentIntent(
+            patientId,
+            Number(planPackage.amount),
+            PaymentType.plan,
+            {
+              packageId,
+              userId: patientId,
+              userPlanId: userPlan.id,
+              bookingId: pendingBooking.id, // ← webhook uses this to confirm booking
+              type: 'plan',
+            },
+          );
+
+          return {
+            requiresPlanPurchase: true,
+            message:
+              'No active plan available. Complete the plan payment — your booking will be confirmed automatically.',
+            booking: pendingBooking,
+            paymentOrder,
+            plan: {
+              id: planPackage.id,
+              name: planPackage.name,
+              amount: planPackage.amount,
+              bookingFrequency: planPackage.bookingFrequency,
+              timePeriod: planPackage.timePeriod,
+            },
+          };
+        }
+
+        throw new BadRequestException(
+          'No active plan with available bookings. Please provide a packageId to purchase a new plan.',
+        );
       }
 
       console.log('📦 Using plan:', selectedPlan);
@@ -174,7 +384,11 @@ export class BookingsService {
 
       console.log('📉 Decremented plan usage for:', selectedPlan.id);
 
-      await this.markDoctorUnavailable(assignedDoctorId, new Date(scheduledAt));
+      await this.markDoctorUnavailable(
+        assignedDoctorId,
+        new Date(scheduledAt),
+        durationMinutes,
+      );
 
       await this.prisma.consultationSession.create({
         data: {
@@ -182,10 +396,25 @@ export class BookingsService {
           date: new Date(scheduledAt),
           status: 'pending',
           sessionType,
+          durationInMinutes: durationMinutes,
         },
       });
 
       console.log('🗓️ Consultation session created for booking:', booking.id);
+
+      await this.sendDoctorBookingStatusEmail(booking.id, 'confirmed');
+
+      // 🔔 Notify doctor about the new booking (fire-and-forget)
+      this.notificationsService
+        .notifyDoctorNewBooking(
+          assignedDoctorId,
+          client.name,
+          new Date(scheduledAt),
+          booking.id,
+        )
+        .catch((err) =>
+          console.warn('⚠️ [notify] Failed to send doctor booking notification:', err.message),
+        );
 
       return booking;
     }
@@ -200,12 +429,21 @@ export class BookingsService {
     doctorId?: string;
     fromDate?: string;
     toDate?: string;
+    status?: string;
   }) {
-    const { patientId, doctorId, fromDate, toDate } = filter || {};
+    const { patientId, doctorId, fromDate, toDate, status } = filter || {};
     const where: any = {};
 
     if (patientId) where.patientId = patientId;
     if (doctorId) where.doctorId = doctorId;
+    
+    if (status) {
+      where.status = status;
+    } else {
+      // Exclude pending-payment and failed bookings by default so only
+      // confirmed and cancelled bookings are surfaced to users/doctors.
+      where.status = { notIn: ['pending', 'failed'] };
+    }
 
     if (fromDate || toDate) {
       const scheduledAt: any = {};
@@ -263,9 +501,9 @@ export class BookingsService {
 
   // Update booking data
   async update(id: string, dto: UpdateBookingDto) {
-    await this.findOne(id);
+    const currentBooking = await this.findOne(id);
 
-    return this.prisma.booking.update({
+    const updatedBooking = await this.prisma.booking.update({
       where: { id },
       data: {
         ...(dto.doctorId && { doctorId: dto.doctorId }),
@@ -278,6 +516,22 @@ export class BookingsService {
         ...(dto.paymentType && { paymentType: dto.paymentType }),
       },
     });
+
+    if (
+      dto.status === BookingStatus.confirmed &&
+      currentBooking.status !== BookingStatus.confirmed
+    ) {
+      await this.sendDoctorBookingStatusEmail(id, 'confirmed');
+    }
+
+    if (
+      dto.status === BookingStatus.cancelled &&
+      currentBooking.status !== BookingStatus.cancelled
+    ) {
+      await this.sendDoctorBookingStatusEmail(id, 'cancelled');
+    }
+
+    return updatedBooking;
   }
 
   // Delete booking
@@ -286,91 +540,156 @@ export class BookingsService {
     return this.prisma.booking.delete({ where: { id } });
   }
 
-  // Get consultation charge for a doctor and session type
-  async getConsultationCharge(
-    doctorId: string,
-    type: SessionType,
-  ): Promise<number> {
-    const profile = await this.prisma.doctorProfile.findUnique({
-      where: { doctorId },
-    });
-
-    if (!profile) {
-      // default charges if profile missing
-      if (type === SessionType.audio) return 100;
-      if (type === SessionType.video) return 200;
-      return 0;
-    }
-
-    if (type === SessionType.audio)
-      return Number(profile.audioConsultationCharge);
-    if (type === SessionType.video)
-      return Number(profile.videoConsultationCharge);
-    return 0;
-  }
-
   // Find a doctor available at a given scheduledAt datetime
   // Assign available doctor
-  async assignAvailableDoctor(scheduledAt: Date): Promise<string> {
+  async assignAvailableDoctor(
+    scheduledAt: Date,
+    durationMinutes?: number,
+  ): Promise<string> {
+    const bookingSettings = durationMinutes
+      ? null
+      : await this.getBookingSettings();
+    const effectiveDurationMinutes = durationMinutes ?? bookingSettings!.durationMinutes;
+
     const scheduledStart = dayjs(scheduledAt).utc();
-    const scheduledEnd = scheduledStart.add(30, 'minute');
+    const scheduledEnd = scheduledStart.add(effectiveDurationMinutes, 'minute');
     const dayOfWeek = scheduledStart.day();
 
-    const scheduledTimeStart = new Date(
-      Date.UTC(1970, 0, 1, scheduledStart.hour(), scheduledStart.minute()),
-    );
-    const scheduledTimeEnd = new Date(
-      Date.UTC(1970, 0, 1, scheduledEnd.hour(), scheduledEnd.minute()),
-    );
+    // Convert scheduled start/end to minutes-from-midnight (UTC) for time coverage check.
+    // We do NOT use the 1970-epoch trick — stored timeslot times may be on 1969-12-31
+    // (when IST→UTC conversion crosses the day boundary) making epoch-date comparisons
+    // unreliable. Instead we compare UTC hours/minutes directly in application code.
+    const scheduledStartMins = scheduledStart.hour() * 60 + scheduledStart.minute();
+    const scheduledEndMins   = scheduledEnd.hour()   * 60 + scheduledEnd.minute();
+    // Does the session itself cross midnight? (e.g. 23:00 + 60 min = 00:00 next day)
+    const sessionCrossesMidnight = scheduledEnd.date() !== scheduledStart.date();
+
+    // Start of the overlap window: any booking that started within
+    // (scheduledStart - sessionDuration, scheduledEnd) would overlap with
+    // the requested slot.  Using "gte scheduledStart - duration" means a
+    // back-to-back booking (ends exactly at scheduledStart) is allowed.
+    const overlapWindowStart = scheduledStart
+      .subtract(effectiveDurationMinutes, 'minute')
+      .add(1, 'millisecond')
+      .toDate();
 
     console.log('🕒 Finding doctor for:', scheduledStart.toISOString());
+    console.log('🕒 scheduledStartMins:', scheduledStartMins, 'scheduledEndMins:', scheduledEndMins, 'crossesMidnight:', sessionCrossesMidnight);
 
-    const doctors = await this.prisma.user.findMany({
-      where: {
-        role: { name: 'doctor' },
-        bookingsAsDoctor: {
-          none: {
-            scheduledAt: {
-              gte: scheduledStart.toDate(),
-              lt: scheduledEnd.toDate(),
+    return this.prisma.$transaction(async (tx) => {
+      // Fetch all active doctors that have a timeslot on this UTC day-of-week,
+      // are not blocked by a pending/confirmed booking, and are not marked unavailable.
+      // Time-range coverage is verified in application code below.
+      const candidates = await tx.user.findMany({
+        where: {
+          role: { name: 'doctor' },
+          status: 'active',
+          bookingsAsDoctor: {
+            none: {
+              scheduledAt: {
+                gte: overlapWindowStart,
+                lt: scheduledEnd.toDate(),
+              },
+              status: { in: ['pending', 'confirmed'] },
             },
-            status: { in: ['pending', 'confirmed'] },
+          },
+          doctorUnavailabilities: {
+            none: {
+              startTime: { lte: scheduledStart.toDate() },
+              endTime: { gt: scheduledStart.toDate() },
+            },
+          },
+          timeslots: {
+            some: { dayOfWeek, isRecurring: true },
           },
         },
-        doctorUnavailabilities: {
-          none: {
-            startTime: { lte: scheduledStart.toDate() },
-            endTime: { gt: scheduledStart.toDate() },
+        orderBy: [
+          { bookingQueueOrder: 'asc' },
+          { createdAt: 'asc' },
+          { id: 'asc' },
+        ],
+        select: {
+          id: true,
+          bookingQueueOrder: true,
+          timeslots: {
+            where: { dayOfWeek, isRecurring: true },
+            select: { startTime: true, endTime: true },
           },
         },
-        timeslots: {
-          some: {
-            dayOfWeek,
-            isRecurring: true,
-            startTime: { lte: scheduledTimeStart },
-            endTime: { gte: scheduledTimeEnd },
-          },
+      });
+
+      // Filter candidates whose timeslot actually covers the scheduled session.
+      // Uses UTC hours from stored times (correct regardless of the epoch date stored).
+      const availableDoctor = candidates.find((doctor) =>
+        doctor.timeslots.some((slot) => {
+          const slotStartMins = slot.startTime.getUTCHours() * 60 + slot.startTime.getUTCMinutes();
+          const slotEndMins   = slot.endTime.getUTCHours()   * 60 + slot.endTime.getUTCMinutes();
+          // A slot crosses midnight when its end (in UTC minutes) is <= its start.
+          const slotCrossesMidnight = slotEndMins <= slotStartMins;
+
+          if (!sessionCrossesMidnight && !slotCrossesMidnight) {
+            // Simple same-day case: slot must fully contain the session.
+            return slotStartMins <= scheduledStartMins && slotEndMins >= scheduledEndMins;
+          }
+
+          if (sessionCrossesMidnight && slotCrossesMidnight) {
+            // Both cross midnight: compare independently on each side.
+            return slotStartMins <= scheduledStartMins && slotEndMins >= scheduledEndMins;
+          }
+
+          if (sessionCrossesMidnight && !slotCrossesMidnight) {
+            // Session crosses midnight but slot doesn't — slot cannot cover it.
+            return false;
+          }
+
+          // Slot crosses midnight, session doesn't — session is fully within one half.
+          // "Before midnight" half: session starts after slot start.
+          // "After midnight" half: session ends before slot end.
+          return scheduledStartMins >= slotStartMins || scheduledEndMins <= slotEndMins;
+        }),
+      );
+
+      console.log('🔍 Available doctor selected for queue:', availableDoctor ?? null);
+
+      if (!availableDoctor) {
+        console.warn('⚠️ No available doctor for:', scheduledStart.toISOString());
+        throw new BadRequestException('No doctors available at this time slot');
+      }
+
+      const queueStats = await tx.user.aggregate({
+        where: {
+          role: { name: 'doctor' },
+          status: 'active',
         },
-      },
-      take: 1,
+        _max: {
+          bookingQueueOrder: true,
+        },
+      });
+
+      const nextQueueOrder = (queueStats._max.bookingQueueOrder ?? 0) + 1;
+
+      await tx.user.update({
+        where: { id: availableDoctor.id },
+        data: { bookingQueueOrder: nextQueueOrder },
+      });
+
+      return availableDoctor.id;
     });
-
-    console.log('🔍 Available doctors:', doctors);
-
-    const availableDoctor = doctors[0];
-
-    if (!availableDoctor) {
-      console.warn('⚠️ No available doctor for:', scheduledStart.toISOString());
-      throw new BadRequestException('No doctors available at this time slot');
-    }
-
-    return availableDoctor.id;
   }
 
   // Mark unavailability
-  async markDoctorUnavailable(doctorId: string, scheduledAt: Date) {
-    const slotStart = dayjs(scheduledAt);
-    const slotEnd = slotStart.add(30, 'minute');
+  async markDoctorUnavailable(
+    doctorId: string,
+    scheduledAt: Date,
+    durationMinutes?: number,
+  ) {
+    const bookingSettings = durationMinutes
+      ? null
+      : await this.getBookingSettings();
+    const effectiveDurationMinutes = durationMinutes ?? bookingSettings!.durationMinutes;
+
+    const slotStart = dayjs(scheduledAt).utc();
+    const slotEnd = slotStart.add(effectiveDurationMinutes, 'minute');
 
     console.log('🛑 Marking unavailable:', {
       doctorId,
@@ -394,7 +713,7 @@ export class BookingsService {
     const created = await this.prisma.doctorUnavailability.create({
       data: {
         doctorId,
-        date: slotStart.startOf('day').toDate(),
+        date: slotStart.utc().startOf('day').toDate(),
         startTime: slotStart.toDate(),
         endTime: slotEnd.toDate(),
         reason: 'Booked session',
@@ -405,12 +724,20 @@ export class BookingsService {
   }
 
   async createConsultationSession(booking: Booking) {
-    await this.prisma.consultationSession.create({
-      data: {
+    const bookingSettings = await this.getBookingSettings();
+
+    await this.prisma.consultationSession.upsert({
+      where: { bookingId: booking.id },
+      update: {
+        zegocloudRoomId: `zego-${booking.id}`,
+      },
+      create: {
         bookingId: booking.id,
         date: booking.scheduledAt,
         status: SessionStatusEnum.pending,
         sessionType: booking.sessionType,
+        durationInMinutes: bookingSettings.durationMinutes,
+        zegocloudRoomId: `zego-${booking.id}`,
       },
     });
   }

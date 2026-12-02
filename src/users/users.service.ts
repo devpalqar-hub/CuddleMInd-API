@@ -3,11 +3,13 @@ import {
   NotFoundException,
   ConflictException,
 } from '@nestjs/common';
+import { OnEvent } from '@nestjs/event-emitter';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateUserDto } from './dto/create-user.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
 import * as bcrypt from 'bcryptjs';
 import dayjs from 'dayjs';
+import { CreateRoleDto } from './dto/create-role.dto';
 
 export interface FindAllOptions {
   page: number;
@@ -19,7 +21,21 @@ export interface FindAllOptions {
 
 @Injectable()
 export class UsersService {
-  constructor(private readonly prisma: PrismaService) {}
+  /** In-memory set of doctor IDs currently connected to the WebSocket. */
+  private onlineDoctorIds = new Set<string>();
+
+  @OnEvent('doctor.online')
+  handleDoctorOnline(payload: { doctorId: string }) {
+    this.onlineDoctorIds.add(payload.doctorId);
+    console.log(`🟢 Doctor online: ${payload.doctorId} (total: ${this.onlineDoctorIds.size})`);
+  }
+
+  @OnEvent('doctor.offline')
+  handleDoctorOffline(payload: { doctorId: string }) {
+    this.onlineDoctorIds.delete(payload.doctorId);
+    console.log(`🔴 Doctor offline: ${payload.doctorId} (total: ${this.onlineDoctorIds.size})`);
+  }
+  constructor(private readonly prisma: PrismaService) { }
 
   async create(createUserDto: CreateUserDto) {
     const { name, email, phone, password, role } = createUserDto;
@@ -35,6 +51,19 @@ export class UsersService {
     if (!roleEntity) throw new NotFoundException('Role not found');
 
     const hashedPassword = await bcrypt.hash(password, 10);
+    const isDoctor = roleEntity.name === 'doctor';
+
+    const bookingQueueOrder = isDoctor
+      ? ((await this.prisma.user.aggregate({
+        where: {
+          role: { name: 'doctor' },
+          status: 'active',
+        },
+        _max: {
+          bookingQueueOrder: true,
+        },
+      }))._max.bookingQueueOrder ?? 0) + 1
+      : undefined;
 
     const user = await this.prisma.user.create({
       data: {
@@ -43,6 +72,9 @@ export class UsersService {
         phone,
         password: hashedPassword,
         roleId: roleEntity.id,
+        ...(bookingQueueOrder !== undefined
+          ? { bookingQueueOrder }
+          : {}),
       },
       include: { role: true },
     });
@@ -101,6 +133,10 @@ export class UsersService {
     const now = new Date();
     const endWindow = dayjs(now).add(90, 'minute').toDate();
 
+    // Only consider doctors who are currently connected to the WebSocket
+    const onlineIds = Array.from(this.onlineDoctorIds);
+    if (onlineIds.length === 0) return [];
+
     // Get doctors who have no bookings or unavailability in the next 90 minutes
     const busyDoctorIds = await this.prisma.doctorUnavailability.findMany({
       where: {
@@ -136,14 +172,18 @@ export class UsersService {
 
     const availableDoctors = await this.prisma.user.findMany({
       where: {
-        role: {
-          name: 'doctor',
-        },
+        role: { name: 'doctor' },
         id: {
+          in: onlineIds,          // must be connected via WebSocket
           notIn: excludeDoctorIds,
         },
         status: 'active',
       },
+      orderBy: [
+        { bookingQueueOrder: 'asc' },
+        { createdAt: 'asc' },
+        { id: 'asc' },
+      ],
       include: {
         doctorProfile: true,
       },
@@ -155,6 +195,14 @@ export class UsersService {
   async findByRole(roleName: string) {
     const users = await this.prisma.user.findMany({
       where: { role: { name: roleName } },
+      orderBy:
+        roleName === 'doctor'
+          ? [
+            { bookingQueueOrder: 'asc' },
+            { createdAt: 'asc' },
+            { id: 'asc' },
+          ]
+          : undefined,
       include: { role: true },
     });
     return users.map(({ password, ...user }) => user);
@@ -300,5 +348,22 @@ export class UsersService {
     await this.findOne(id); // Ensures user exists
     await this.prisma.user.delete({ where: { id } });
     return { message: `User with ID ${id} deleted successfully` };
+  }
+
+
+  async createRole(createRoleDto: CreateRoleDto) {
+    const existingRole = await this.prisma.role.findUnique({
+      where: { name: createRoleDto.name },
+    });
+
+    if (existingRole) {
+      throw new ConflictException('Role already exists');
+    }
+
+    return await this.prisma.role.create({
+      data: {
+        name: createRoleDto.name,
+      },
+    });
   }
 }

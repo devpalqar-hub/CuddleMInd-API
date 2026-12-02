@@ -2,11 +2,9 @@ import { Injectable } from '@nestjs/common';
 import { UpdateTimeSlotDto } from './dto/update-time-slot.dto';
 import { PrismaService } from 'src/prisma/prisma.service';
 import {
-  startOfDay,
-  endOfDay,
-  getDay,
   addMinutes,
-  isBefore,
+  addDays,
+  isAfter,
   set,
 } from 'date-fns';
 import { zonedTimeToUtc, format, utcToZonedTime } from 'date-fns-tz';
@@ -33,8 +31,23 @@ export class TimeSlotsService {
   }
 
   async getAvailableTimeslots(dateString: string, doctorId?: string) {
-    const date = new Date(dateString);
-    const dayOfWeek = getDay(date); // Sunday = 0, Saturday = 6
+    // Always work in UTC so that dayOfWeek, startOfDay, and endOfDay are
+    // consistent regardless of the server's local timezone.
+    const dateUtc = new Date(dateString); // e.g. "2026-03-01" → 2026-03-01T00:00:00.000Z
+    const dayOfWeek = dateUtc.getUTCDay(); // UTC day-of-week (0=Sun … 6=Sat)
+
+    const utcDayStart = new Date(Date.UTC(
+      dateUtc.getUTCFullYear(),
+      dateUtc.getUTCMonth(),
+      dateUtc.getUTCDate(),
+      0, 0, 0, 0,
+    ));
+    const utcDayEnd = new Date(Date.UTC(
+      dateUtc.getUTCFullYear(),
+      dateUtc.getUTCMonth(),
+      dateUtc.getUTCDate(),
+      23, 59, 59, 999,
+    ));
 
     const timeslotWhere: any = {
       dayOfWeek,
@@ -47,92 +60,129 @@ export class TimeSlotsService {
 
     const bookingWhere: any = {
       scheduledAt: {
-        gte: startOfDay(date),
-        lte: endOfDay(date),
+        gte: utcDayStart,
+        lte: utcDayEnd,
       },
-      status: { in: ['pending', 'confirmed'] },
+      // Only confirmed bookings block a slot — pending-payment bookings do NOT
+      // block display slots until payment is captured via webhook.
+      status: { in: ['confirmed'] },
     };
 
     if (doctorId) {
       bookingWhere.doctorId = doctorId;
     }
 
+    // Use a range instead of an exact date match so that any small timestamp
+    // difference never silently drops unavailability records.
     const unavailabilityWhere: any = {
-      date,
+      startTime: { lt: utcDayEnd },
+      endTime:   { gt: utcDayStart },
     };
 
     if (doctorId) {
       unavailabilityWhere.doctorId = doctorId;
     }
 
-    const [timeslots, bookings, unavailabilities] = await Promise.all([
+    const [timeslots, bookings, unavailabilities, bookingSetting] = await Promise.all([
       this.prisma.timeslot.findMany({
         where: { ...timeslotWhere, doctor: { status: 'active' } },
       }),
       this.prisma.booking.findMany({ where: bookingWhere }),
       this.prisma.doctorUnavailability.findMany({ where: unavailabilityWhere }),
+      this.prisma.bookingSetting.findFirst({ where: { settingKey: 'default' } }),
     ]);
 
-    const slotDuration = 30; // minutes
-    const availableIntervals: { start: Date; end: Date }[] = [];
+    // Duration of an actual booked session (used to test if an existing booking
+    // overlaps a candidate display slot). Falls back to 30 min if settings are missing.
+    const bookingSessionMinutes: number =
+      bookingSetting?.bookingDurationMinutes ?? 30;
+
+    const slotDuration = 30; // display granularity is always 30 minutes
+
+    // Map of ISO-start → { start, end, freeDoctors }
+    const intervalDoctorCountMap = new Map<
+      string,
+      { start: Date; end: Date; freeDoctors: Set<string> }
+    >();
 
     for (const slot of timeslots) {
-      // Apply the saved UTC times to the selected date
-      const startTime = new Date(date);
-      startTime.setUTCHours(
+      const slotDoctorId = slot.doctorId;
+
+      // Build the interval boundaries for this date in UTC.
+      const startTime = new Date(Date.UTC(
+        dateUtc.getUTCFullYear(),
+        dateUtc.getUTCMonth(),
+        dateUtc.getUTCDate(),
         slot.startTime.getUTCHours(),
         slot.startTime.getUTCMinutes(),
-        0,
-        0,
-      );
+        0, 0,
+      ));
 
-      const endTime = new Date(date);
-      endTime.setUTCHours(
+      let endTime = new Date(Date.UTC(
+        dateUtc.getUTCFullYear(),
+        dateUtc.getUTCMonth(),
+        dateUtc.getUTCDate(),
         slot.endTime.getUTCHours(),
         slot.endTime.getUTCMinutes(),
-        0,
-        0,
-      );
+        0, 0,
+      ));
+
+      // If endTime is before or equal to startTime, the slot crosses midnight.
+      // Add one day to endTime to handle this correctly.
+      if (endTime <= startTime) {
+        endTime = addDays(endTime, 1);
+      }
 
       let current = new Date(startTime);
 
-      while (
-        isBefore(addMinutes(current, slotDuration), endTime) ||
-        +current === +endTime
-      ) {
+      // Show a slot as long as a full 30-min interval fits within the schedule.
+      while (!isAfter(addMinutes(current, slotDuration), endTime)) {
         const intervalStart = new Date(current);
         const intervalEnd = addMinutes(intervalStart, slotDuration);
         current = intervalEnd;
 
-        const overlapsBooking = bookings.some((b) => {
-          const bTime = b.scheduledAt.getTime();
-          return (
-            bTime >= intervalStart.getTime() && bTime < intervalEnd.getTime()
-          );
+        // Check whether THIS doctor has a confirmed booking overlapping this slot.
+        // Use the actual booking session duration (bookingSessionMinutes) so that
+        // a 60-min session at 11:30 blocks 11:30 onward but NOT 11:00.
+        const isBookingOverlap = bookings.some((b) => {
+          if (b.doctorId !== slotDoctorId) return false;
+          const bookedStart = b.scheduledAt.getTime();
+          const bookedEnd = bookedStart + bookingSessionMinutes * 60_000;
+          return bookedStart < intervalEnd.getTime() && bookedEnd > intervalStart.getTime();
         });
 
-        const overlapsUnavailability = unavailabilities.some((u) => {
+        const isUnavailabilityOverlap = unavailabilities.some((u) => {
+          if (u.doctorId !== slotDoctorId) return false;
           return (
             intervalStart < new Date(u.endTime) &&
-            intervalEnd > new Date(u.startTime)
+            intervalEnd   > new Date(u.startTime)
           );
         });
 
-        if (!overlapsBooking && !overlapsUnavailability) {
-          availableIntervals.push({
-            start: intervalStart,
-            end: intervalEnd,
-          });
+        // Each free 30-min slot is shown independently.
+        // No contiguous-block minimum — a single free half-hour slot is valid.
+        if (!isBookingOverlap && !isUnavailabilityOverlap) {
+          const key = intervalStart.toISOString();
+          if (!intervalDoctorCountMap.has(key)) {
+            intervalDoctorCountMap.set(key, {
+              start: intervalStart,
+              end: intervalEnd,
+              freeDoctors: new Set(),
+            });
+          }
+          intervalDoctorCountMap.get(key)!.freeDoctors.add(slotDoctorId);
         }
       }
     }
 
-    // Return ISO UTC strings for frontend
-    return availableIntervals
+    // Return ISO UTC strings for frontend.
+    // availableCount = number of doctors who can still take this slot.
+    return Array.from(intervalDoctorCountMap.values())
       .sort((a, b) => a.start.getTime() - b.start.getTime())
-      .map(({ start, end }) => ({
+      .map(({ start, end, freeDoctors }) => ({
         start: start.toISOString(),
         end: end.toISOString(),
+        availableCount: freeDoctors.size,
       }));
   }
 
